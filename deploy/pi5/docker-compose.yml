@@ -628,7 +628,10 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  # ---- v1.0 / v1.1 on-chain observability daemons -------------------------
+  # ---- v1.0 / v1.1 on-chain services -------------------------------------
+  # These are opt-in because public Sepolia RPC failures can otherwise create
+  # a high-churn restart loop on the Pi. Start them explicitly with:
+  #   docker compose --profile chain-services up -d
   # audit-monitor indexes the Adamaton v1.0 Audit contract on Sepolia
   # mainnet-shadow (chain 11155111). Live WS subscription to OutcomePosted,
   # OutcomeChallenged, OutcomeFinalizedChallenged. Exposes /health,
@@ -642,6 +645,7 @@ services:
   #     in-memory snapshot rebuilds on every restart. Bump the value
   #     when the contract is re-deployed.
   audit-monitor:
+    profiles: ["chain-services"]
     image: ${WORKSTATION_IP:-10.0.4.37}:5000/adamaton-audit-monitor:${ADAMATON_AUDIT_MONITOR_TAG:-main}
     env_file: [.env, image-tags.env]
     command:
@@ -676,6 +680,7 @@ services:
   # Sepolia (chain 11155111). Serves /network-api/federation/* via Caddy.
   # Same WS RPC + tight --from-block window as audit-monitor.
   federation-monitor:
+    profiles: ["chain-services"]
     image: ${WORKSTATION_IP:-10.0.4.37}:5000/adamaton-federation-monitor:${ADAMATON_FEDERATION_MONITOR_TAG:-main}
     env_file: [.env, image-tags.env]
     command:
@@ -696,6 +701,7 @@ services:
   # ledger-monitor indexes the Adamaton v1.0 Ledger contract on Sepolia.
   # Serves /network-api/ledger/* via Caddy.
   ledger-monitor:
+    profiles: ["chain-services"]
     image: ${WORKSTATION_IP:-10.0.4.37}:5000/adamaton-ledger-monitor:${ADAMATON_LEDGER_MONITOR_TAG:-main}
     env_file: [.env, image-tags.env]
     command:
@@ -719,6 +725,7 @@ services:
   # Workers pipe /announcements → adamaton-wallet stealth scan with
   # their viewing key to detect incoming stealth payments.
   stealthmonitor:
+    profiles: ["chain-services"]
     image: ${WORKSTATION_IP:-10.0.4.37}:5000/adamaton-stealthmonitor:${ADAMATON_STEALTHMONITOR_TAG:-main}
     env_file: [.env, image-tags.env]
     command:
@@ -752,6 +759,7 @@ services:
   # re-submit already-finalized outcomes (the contract reverts on
   # double finalize, which the daemon already gracefully handles).
   finalize-bot:
+    profiles: ["chain-services"]
     image: ${WORKSTATION_IP:-10.0.4.37}:5000/adamaton-finalize-bot:${ADAMATON_FINALIZE_BOT_TAG:-main}
     env_file: [.env, image-tags.env]
     command:
