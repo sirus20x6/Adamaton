@@ -641,9 +641,9 @@ services:
   # Sepolia RPC notes:
   #   - PublicNode's WS endpoint returns standard JSON-RPC responses that
   #     go-ethereum accepts for both eth_chainId and eth_subscribe.
-  #   - The daemons use WS for live eth_subscribe and HTTP for startup
-  #     eth_getLogs backfill. Override SEPOLIA_RPC_WS / SEPOLIA_RPC_HTTP
-  #     in .env if you have paid/private endpoints.
+  #   - The daemons use PublicNode WS for live eth_subscribe and Tenderly
+  #     HTTP for startup eth_getLogs backfill. Override SEPOLIA_RPC_WS /
+  #     SEPOLIA_RPC_HTTP in .env if you have paid/private endpoints.
   #   - HTTP-only RPCs return "notifications not supported" from the
   #     abigen Watch* helpers, so --rpc must stay on WS.
   #   - --from-block is set to roughly the deploy window so the daemon's
@@ -655,7 +655,7 @@ services:
     env_file: [.env, image-tags.env]
     command:
       - --rpc=${SEPOLIA_RPC_WS:-wss://ethereum-sepolia-rpc.publicnode.com}
-      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://ethereum-sepolia-rpc.publicnode.com}
+      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://sepolia.gateway.tenderly.co}
       - --chain-id=11155111
       - --audit-address=0xf3922cf86227301ac9a6b856fe6b577a09f96670
       - --http-addr=0.0.0.0:9275
@@ -680,7 +680,7 @@ services:
     env_file: [.env, image-tags.env]
     command:
       - --rpc=${SEPOLIA_RPC_WS:-wss://ethereum-sepolia-rpc.publicnode.com}
-      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://ethereum-sepolia-rpc.publicnode.com}
+      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://sepolia.gateway.tenderly.co}
       - --chain-id=11155111
       - --federation-address=0xe9b840d0454161742eb65b295af4d0aa3723026e
       - --http-addr=0.0.0.0:9276
@@ -702,7 +702,7 @@ services:
     env_file: [.env, image-tags.env]
     command:
       - --rpc=${SEPOLIA_RPC_WS:-wss://ethereum-sepolia-rpc.publicnode.com}
-      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://ethereum-sepolia-rpc.publicnode.com}
+      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://sepolia.gateway.tenderly.co}
       - --chain-id=11155111
       - --ledger-address=0x6dced8becbc68b2454ba03756078f0242578737d
       - --http-addr=0.0.0.0:9277
@@ -727,7 +727,7 @@ services:
     env_file: [.env, image-tags.env]
     command:
       - --rpc=${SEPOLIA_RPC_WS:-wss://ethereum-sepolia-rpc.publicnode.com}
-      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://ethereum-sepolia-rpc.publicnode.com}
+      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://sepolia.gateway.tenderly.co}
       - --chain-id=11155111
       - --announcer-address=0x21948CE4758f7641f56a8C57f57fe0532011a1A2
       - --http-addr=0.0.0.0:9279
@@ -762,7 +762,7 @@ services:
     env_file: [.env, image-tags.env]
     command:
       - --rpc=${SEPOLIA_RPC_WS:-wss://ethereum-sepolia-rpc.publicnode.com}
-      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://ethereum-sepolia-rpc.publicnode.com}
+      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://sepolia.gateway.tenderly.co}
       - --chain-id=11155111
       - --audit-address=0xf3922cf86227301ac9a6b856fe6b577a09f96670
       - --ledger-address=0x6dced8becbc68b2454ba03756078f0242578737d
