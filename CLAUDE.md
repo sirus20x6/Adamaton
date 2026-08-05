@@ -48,8 +48,13 @@ not report a half-finished change as complete.** Carry every change all the way 
   for the new symbols, install it to the launch path, and restart the process (a replaced binary shows as
   `…(deleted)` in `/proc/<pid>/exe`). See [docs/CROSS_MODULE.md](docs/CROSS_MODULE.md).
 - **Never mark anything "done" while it is merged-but-undeployed** — in your own reporting and in kanban:
-  `kanban_complete_card` and the Done column mean *deployed + verified*, not merged. A merged,
-  not-yet-deployed card stays in Review with the remaining deploy step named.
+  `kanban_complete_card` and the Done column mean *committed + PR'd + merged to main/master +
+  deployed + verified*, not merely coded or merged. A merged, not-yet-deployed card stays in Review with
+  the remaining deploy step named.
+- **Do not move to the next Kanban card until the current card is on trunk.** Work in a feature-branch
+  worktree, commit the intended changes, open a PR targeting `main`/`master`, merge that PR into
+  `main`/`master` itself, and verify trunk contains the result. Do not merge into an intermediate or stale
+  branch and call the card complete.
 - If you are **genuinely hard-blocked** from finishing a leg (infra down, a secret only the user holds),
   say so **explicitly** and name the exact step that remains — never let it read as finished.
 
@@ -69,7 +74,7 @@ bin/adam claim cross/my-task
 # → creates worktrees/<you>-my-task with all submodules initialized
 ```
 
-When done:
+When code is merged and the umbrella pin/deploy steps are handled:
 
 ```bash
 bin/adam release platform/my-task        # pushes branch, removes worktree, deletes lockfile

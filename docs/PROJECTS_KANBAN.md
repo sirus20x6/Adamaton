@@ -107,6 +107,8 @@ CREATE TABLE evo.terminal_sessions (
 CREATE INDEX terminal_sessions_project_idx ON evo.terminal_sessions (project_id, status);
 
 -- evo.kanban_boards / _columns / _cards / _comments  (017_kanban.up.sql)
+-- archive support in 0022_kanban_card_archive.up.sql
+-- dependency links in 0023_kanban_card_links.up.sql
 CREATE TABLE evo.kanban_boards (
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES evo.projects(id) ON DELETE CASCADE,
     name TEXT NOT NULL, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -121,19 +123,28 @@ CREATE TABLE evo.kanban_cards (
     column_id TEXT NOT NULL REFERENCES evo.kanban_columns(id) ON DELETE CASCADE,
     board_id  TEXT NOT NULL REFERENCES evo.kanban_boards(id)  ON DELETE CASCADE,  -- denormalized
     title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
-    priority   TEXT NOT NULL DEFAULT 'normal',   -- immediate|normal|background (budget router)
+    priority   TEXT NOT NULL DEFAULT 'normal',   -- low|normal|high|urgent
     difficulty TEXT NOT NULL DEFAULT 'medium',   -- trivial..expert (budget router)
     position INT NOT NULL,
     claim_status TEXT NOT NULL DEFAULT 'unclaimed', -- unclaimed|claimed|done|failed
     claimed_by TEXT, claim_token UUID, claimed_at TIMESTAMPTZ,
     result_task_id TEXT, result_summary TEXT, result_pr_url TEXT,
+    archived_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX cards_column_idx ON evo.kanban_cards (column_id, position);
 CREATE INDEX cards_claim_idx  ON evo.kanban_cards (board_id, claim_status, claimed_at);
+CREATE INDEX cards_archived_board_idx ON evo.kanban_cards (board_id, archived_at DESC) WHERE archived_at IS NOT NULL;
 CREATE TABLE evo.kanban_comments (
     id TEXT PRIMARY KEY, card_id TEXT NOT NULL REFERENCES evo.kanban_cards(id) ON DELETE CASCADE,
     author TEXT NOT NULL, text TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE evo.kanban_card_links (
+    source_card_id TEXT NOT NULL REFERENCES evo.kanban_cards(id) ON DELETE CASCADE, -- prerequisite
+    target_card_id TEXT NOT NULL REFERENCES evo.kanban_cards(id) ON DELETE CASCADE, -- blocked card
+    link_type TEXT NOT NULL DEFAULT 'blocks',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (source_card_id, target_card_id, link_type)
 );
 ```
 
@@ -183,11 +194,15 @@ upgrade via token query param (browsers can't set WS headers).
 | Verb | Path |
 |------|------|
 | GET/POST | `/api/v1/projects/{id}/kanban/boards` |
-| GET | `/api/v1/kanban/boards/{bid}` (board + columns + cards) |
+| GET | `/api/v1/kanban/boards/{bid}?include_archived=` (board + columns + flat cards + comments + links; archived hidden by default) |
 | POST | `/api/v1/kanban/boards/{bid}/cards` |
-| GET | `/api/v1/kanban/boards/{bid}/ready` (unclaimed cards in the `is_ready` column) |
-| POST | `/api/v1/kanban/cards/{cid}/claim` — **atomic**: `pg_advisory_xact_lock(hashtext(cid))` then `UPDATE … SET claim_status='claimed', claim_token=gen_random_uuid() WHERE claim_status='unclaimed'`; returns token or 409 |
+| GET | `/api/v1/kanban/boards/{bid}/ready` (unclaimed, unarchived, dependency-unblocked cards in the `is_ready` column) |
+| POST | `/api/v1/kanban/boards/{bid}/archive-done` |
+| POST | `/api/v1/kanban/boards/{bid}/release-stale` |
+| POST | `/api/v1/kanban/cards/{cid}/claim` - **atomic**: `pg_advisory_xact_lock(hashtext(cid))` then guarded update; returns token or 409 if claimed, archived, or blocked |
 | POST | `/api/v1/kanban/cards/{cid}/move` · `/complete` · `/release` · `/comment` (token-gated) |
+| POST | `/api/v1/kanban/cards/{cid}/reopen` · `/archive` · `/restore` |
+| POST/DELETE | `/api/v1/kanban/cards/{cid}/dependencies` · `/dependencies/{dep}` |
 
 ## 4. MCP plan (delegator)
 
@@ -203,12 +218,27 @@ The tools are **thin REST clients** of the apiserver (decision 2); base URL from
 | `kanban_create_board` | POST …/kanban/boards (seeds Backlog/Ready/In Progress/Review/Done) |
 | `kanban_list_boards` | GET …/kanban/boards |
 | `kanban_add_card` | POST …/boards/{bid}/cards |
+| `kanban_get_board` | GET …/boards/{bid}?include_archived= |
 | `kanban_list_ready_cards` | GET …/boards/{bid}/ready |
 | `kanban_claim_card` | POST …/cards/{cid}/claim → returns `claim_token` |
 | `kanban_move_card` | POST …/cards/{cid}/move (token) |
 | `kanban_add_comment` | POST …/cards/{cid}/comment |
 | `kanban_complete_card` | POST …/cards/{cid}/complete (token, attaches result) |
 | `kanban_release_card` | POST …/cards/{cid}/release (token) |
+| `kanban_reopen_card` | POST …/cards/{cid}/reopen |
+| `kanban_archive_card` | POST …/cards/{cid}/archive |
+| `kanban_restore_card` | POST …/cards/{cid}/restore |
+| `kanban_archive_done_cards` | POST …/boards/{bid}/archive-done |
+| `kanban_release_stale_cards` | POST …/boards/{bid}/release-stale |
+| `kanban_add_dependency` | POST …/cards/{cid}/dependencies |
+| `kanban_delete_dependency` | DELETE …/cards/{cid}/dependencies/{dep} |
+
+Agent-facing MCP wording must preserve these invariants:
+
+- `kanban_list_ready_cards` is the only queue agents should pull from; it hides archived cards and cards blocked by incomplete dependencies.
+- Dependencies are explicit edges: `kanban_add_dependency { card_id, depends_on_card_id }` means `card_id` cannot be claimed until `depends_on_card_id` is complete.
+- For coding work, `kanban_complete_card` is valid only after the agent worked in a git worktree, committed intended changes, opened a PR targeting `main`/`master`, merged that PR into `main`/`master`, and verified trunk contains the result.
+- A successful coding card must not be released as a shortcut around commit/PR/merge. If the agent cannot merge to trunk, it should add a comment explaining the state and release the claim for retry.
 
 ## 5. Frontend plan
 
@@ -260,10 +290,12 @@ Atomic claim lives in the apiserver `/claim` handler (advisory lock + guarded
 UPDATE). A stale-claim sweep (small worker or MCP-side cron) flips `claimed`
 cards older than ~30m back to `unclaimed` — handles crashed subagents.
 
-Orchestrator flow: a planner agent calls `kanban_create_board` then one
-`kanban_add_card` per work item (setting `priority`/`difficulty` so each card
-self-describes its budget-router routing). Workers fan out, each claims a card
-atomically, runs the work (often itself a `delegate_task`), then
+Orchestrator flow: a planner agent calls `kanban_create_board`, one
+`kanban_add_card` per work item, and `kanban_add_dependency` for each real
+ordering constraint. `kanban_list_ready_cards` returns only the first unblocked
+wave. Workers fan out, each claims a card atomically, runs the work in an
+isolated worktree (often itself a `delegate_task`), commits, opens a PR, merges
+the PR into `main`/`master`, verifies trunk contains the result, then calls
 `kanban_complete_card` with `result_summary` + `result_task_id`/`result_pr_url`.
 
 Illustrative `.claude/workflows/kanban_orchestrator.js`:
@@ -274,11 +306,12 @@ export default async function ({ agent, parallel, mcp, input }) {
   const planner = agent("planner", { schema: { board_name: "string",
     cards: [{ title: "string", body: "string", priority: "string", difficulty: "string" }] } });
   const plan = await planner.run(`Plan a roadmap for ${project_id}; break it into ` +
-    `discrete, independently-claimable cards.`);
+    `cards, and model real ordering constraints as dependencies.`);
 
   const board = await mcp.kanban_create_board({ project_id, name: plan.board_name });
   const ready = board.columns.find(c => c.is_ready);
   for (const c of plan.cards) await mcp.kanban_add_card({ board_id: board.id, column_id: ready.id, ...c });
+  for (const d of plan.dependencies) await mcp.kanban_add_dependency(d);
 
   const cards = await mcp.kanban_list_ready_cards({ board_id: board.id });
   const results = await parallel(cards.map(card => async () => {
@@ -289,7 +322,7 @@ export default async function ({ agent, parallel, mcp, input }) {
     try {
       await mcp.kanban_move_card({ card_id: card.id, claim_token: claim.claim_token,
         target_column_id: board.columns.find(c => c.name === "In Progress").id });
-      const out = await worker.run(card.body);       // worker may call delegate_task
+      const out = await worker.run(card.body);       // worker uses a worktree, opens PR, merges to trunk
       await mcp.kanban_complete_card({ card_id: card.id, claim_token: claim.claim_token,
         result_summary: out.summary, result_pr_url: out.pr_url });
       return { card: card.id, summary: out.summary };

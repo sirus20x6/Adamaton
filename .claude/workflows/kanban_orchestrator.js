@@ -2,20 +2,20 @@
 // =============================================================================
 // Drives the per-project Kanban board described in docs/PROJECTS_KANBAN.md (§6).
 //
-//   1. A `planner` agent turns a roadmap into a board name + a list of
-//      independently-claimable cards, creates the board, and seeds them into
-//      the Ready column.
-//   2. `parallel()` fans out one `worker` agent per ready card. Each worker
-//      atomically CLAIMS its card, moves it to In Progress, does the work, and
-//      COMPLETEs it (releasing on failure so the card returns to the queue).
+//   1. A `planner` agent turns a roadmap into a board name + dependency-aware
+//      cards, creates the board, and records prerequisite links.
+//   2. `parallel()` fans out one `worker` agent per API-ready card. Each worker
+//      atomically CLAIMS its card, moves it to In Progress, does the work in an
+//      isolated git worktree, and COMPLETEs it only after the PR is merged into
+//      main/master (releasing on failure so the card returns to the queue).
 //
 // HOW THE KANBAN TOOLS ARE CALLED
 // -------------------------------
 // This is the key adaptation from the doc's illustrative sketch: there is NO
 // `mcp.*` helper injected into the workflow body. The kanban_* MCP tools
-// (kanban_create_board, kanban_add_card, kanban_list_ready_cards,
-// kanban_claim_card, kanban_move_card, kanban_complete_card,
-// kanban_release_card, kanban_add_comment) are invoked by the AGENTS
+// (kanban_create_board, kanban_add_card, kanban_add_dependency,
+// kanban_list_ready_cards, kanban_claim_card, kanban_move_card,
+// kanban_complete_card, kanban_release_card, kanban_add_comment) are invoked by the AGENTS
 // THEMSELVES — each agent reaches them via ToolSearch and calls them as part
 // of executing its prompt. So the orchestrator's job is to (a) shape the work
 // into agent runs and (b) tell each agent, in plain language, exactly which
@@ -36,9 +36,9 @@
 
 export const meta = {
   name: "kanban_orchestrator",
-  version: "1.0.0",
+  version: "1.1.0",
   description:
-    "Plan a project roadmap into Kanban cards, then fan out one agent per Ready card to claim, work, and complete it.",
+    "Plan a project roadmap into dependency-aware Kanban cards, then fan out one agent per API-ready card to claim, work, merge to trunk, and complete it.",
   args: {
     project_id: {
       type: "string",
@@ -62,8 +62,9 @@ export default async function ({ agent, parallel, pipeline, phase, log, args }) 
       : "(no explicit roadmap provided — infer a sensible set of discrete work items from the project)";
 
   // ---------------------------------------------------------------------------
-  // Phase 1 — PLAN. The planner creates the board and seeds the Ready column,
-  // then reports the board/column/card IDs the worker phase needs.
+  // Phase 1 — PLAN. The planner creates the board, seeds cards, records
+  // dependency links, then reports the board/column/card IDs the worker phase
+  // needs.
   // ---------------------------------------------------------------------------
   const planResult = await phase("plan", async () => {
     const planner = agent("planner", {
@@ -81,6 +82,12 @@ export default async function ({ agent, parallel, pipeline, phase, log, args }) 
             difficulty: "string",
           },
         ],
+        dependencies: [
+          {
+            card_id: "string",
+            depends_on_card_id: "string",
+          },
+        ],
       },
     });
 
@@ -91,11 +98,18 @@ export default async function ({ agent, parallel, pipeline, phase, log, args }) 
         "ROADMAP / GOAL:",
         roadmap,
         "",
-        "Break the goal into a set of DISCRETE, INDEPENDENTLY-CLAIMABLE cards.",
-        "Each card must be workable on its own with no ordering dependency on a",
-        "sibling card (cards run in parallel). For every card pick a budget-router",
-        "priority (immediate|normal|background) and difficulty (trivial|easy|",
-        "medium|hard|expert) so the card self-describes how it should be routed.",
+        "Break the goal into a set of concrete cards. Prefer cards that can run",
+        "in parallel, but explicitly model real ordering constraints instead of",
+        "hiding them in prose. For every card pick priority (low|normal|high|",
+        "urgent) and difficulty (trivial|easy|medium|hard|expert).",
+        "",
+        "For coding cards, the body MUST be a complete, self-contained task brief",
+        "with acceptance criteria and this completion rule: the worker must use a",
+        "fresh git worktree/branch from current main or master, commit intended",
+        "changes, open a PR targeting main/master, merge that PR into main/master",
+        "(not another branch), verify trunk contains the result, and only then",
+        "complete the Kanban card. A worker must not move to another card before",
+        "its current card is merged to trunk or released with a failure comment.",
         "",
         "Then use the kanban_* MCP tools (find them via ToolSearch) to persist the",
         "board. Call them in EXACTLY this order:",
@@ -108,12 +122,19 @@ export default async function ({ agent, parallel, pipeline, phase, log, args }) 
         "        title, body, priority, difficulty } -> returns the created Card.",
         "     The body MUST be a complete, self-contained task brief: a worker",
         "     agent with no other context will execute it verbatim.",
-        "  3. kanban_list_ready_cards { board_id } to read back the seeded cards.",
+        "  3. For EACH real ordering constraint, call kanban_add_dependency {",
+        "        card_id: <blocked card id>, depends_on_card_id: <prerequisite card id> }.",
+        "     Do not add dependency links for loose preferences; add them only when",
+        "     claiming the dependent card before the prerequisite is complete would",
+        "     create stale, conflicting, or wasted work.",
+        "  4. kanban_list_ready_cards { board_id } to read back only the unclaimed,",
+        "     unarchived, dependency-unblocked cards that can be dispatched now.",
         "",
         "Return JSON matching the schema: board_id, ready_column_id,",
-        "in_progress_column_id, board_name, and cards[] (each with the id returned",
-        "by kanban_add_card / kanban_list_ready_cards, plus title, body, priority,",
-        "difficulty). The card ids MUST be the real ids the API assigned.",
+        "in_progress_column_id, board_name, cards[], and dependencies[]. cards[]",
+        "should contain only cards returned by kanban_list_ready_cards for this",
+        "first wave. dependencies[] should contain all dependency edges created.",
+        "The card ids MUST be the real ids the API assigned.",
       ].join("\n"),
     );
   });
@@ -133,10 +154,11 @@ export default async function ({ agent, parallel, pipeline, phase, log, args }) 
   }
 
   // ---------------------------------------------------------------------------
-  // Phase 2 — WORK. One worker agent per Ready card, all in parallel. Each
-  // worker owns the full claim -> move -> work -> complete/release lifecycle for
-  // its single card. Labels are derived from the array INDEX (deterministic; no
-  // randomness builtin) so each worker is individually identifiable in logs.
+  // Phase 2 — WORK. One worker agent per API-ready card, all in parallel. Each
+  // worker owns the full claim -> move -> worktree -> commit -> PR -> trunk
+  // merge -> complete/release lifecycle for its single card. Labels are derived
+  // from the array INDEX (deterministic; no randomness builtin) so each worker
+  // is individually identifiable in logs.
   // ---------------------------------------------------------------------------
   const results = await phase("work", async () => {
     return parallel(
@@ -180,29 +202,47 @@ export default async function ({ agent, parallel, pipeline, phase, log, args }) 
             `  1. CLAIM: kanban_claim_card { card_id: "${card.id}", agent_id: "${agentId}" }`,
             "     - On success it returns a claim_token. KEEP IT — every later call",
             "       needs it.",
-            "     - On a 409 / already-claimed error, another worker beat you to it.",
-            '       STOP and return { outcome: "skipped", detail: "already claimed" }.',
+            "     - On a 409 error, the card is already claimed, archived, or",
+            "       blocked by incomplete dependencies. STOP and return",
+            '       { outcome: "skipped", detail: <the 409 reason> }.',
             "",
             "  2. MOVE to In Progress: kanban_move_card {",
             `        card_id: "${card.id}", target_column_id: "${planResult.in_progress_column_id}",`,
             "        claim_token: <token> }",
             "",
-            "  3. WORK: actually perform the task described in the card body. For",
+            "  3. WORKTREE: for coding work, create or use an isolated git worktree",
+            "     on a fresh branch based on the current main or master. Fetch/pull",
+            "     trunk before editing. Do not work directly on main/master and do",
+            "     not base the card on a stale feature branch.",
+            "",
+            "  4. WORK: actually perform the task described in the card body. For",
             "     non-trivial coding work prefer delegating to a CLI agent via the",
             "     delegate_task tool (the budget router routes by the card's",
             `     priority="${card.priority}" and difficulty="${card.difficulty}"),`,
             "     then poll get_task_status / get_task_result. Capture the resulting",
-            "     task id and any PR url it produced.",
+            "     task id and any PR URL it produced.",
             "",
-            "  4a. ON SUCCESS — COMPLETE: kanban_complete_card {",
+            "  5. VERIFY: run the relevant tests/checks for the card. If checks cannot",
+            "     run, capture the exact reason in the card comment/result.",
+            "",
+            "  6. COMMIT + PR + MERGE TO TRUNK: commit all intended changes, open a PR",
+            "     targeting main or master, merge that PR into main/master, then verify",
+            "     the main/master branch contains the merged result. The merge target",
+            "     MUST be main/master, not another branch. You MUST NOT claim or move",
+            "     to another card before the current card is merged to trunk or released",
+            "     with a failure comment.",
+            "",
+            "  7a. ON SUCCESS AFTER TRUNK MERGE — COMPLETE: kanban_complete_card {",
             `        card_id: "${card.id}", claim_token: <token>,`,
             "        result_summary: <one-line summary>,",
             "        result_task_id: <delegate_task id, if any>,",
-            "        result_pr_url: <PR url, if any> }",
+            "        result_pr_url: <merged PR URL> }",
             '      Return { outcome: "completed", ... } with the summary and ids.',
             "",
-            "  4b. ON FAILURE (the work errored, not the claim) — RELEASE so the card",
-            "      returns to the queue for a retry: kanban_release_card {",
+            "  7b. ON FAILURE (the work, checks, PR, or trunk merge failed) — first",
+            "      add a comment with kanban_add_comment explaining the failure and",
+            "      current worktree/branch state, then RELEASE so the card returns to",
+            "      the queue for a retry: kanban_release_card {",
             `        card_id: "${card.id}", claim_token: <token> }`,
             '      Return { outcome: "failed", detail: <what went wrong> }.',
             "",
