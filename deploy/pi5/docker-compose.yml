@@ -646,9 +646,10 @@ services:
   #     SEPOLIA_RPC_HTTP in .env if you have paid/private endpoints.
   #   - HTTP-only RPCs return "notifications not supported" from the
   #     abigen Watch* helpers, so --rpc must stay on WS.
-  #   - --from-block is set to roughly the deploy window so the daemon's
-  #     in-memory snapshot rebuilds on every restart. The monitors chunk
-  #     backfill ranges to stay below public provider eth_getLogs caps.
+  #   - --from-block is the historical floor for first boot, but each daemon
+  #     writes a checkpoint after successful chunks so restarts replay only
+  #     missed blocks. --max-backfill-blocks caps first-run/stale-checkpoint
+  #     replay so public RPC does not spend hours on old history.
   audit-monitor:
     profiles: ["chain-services"]
     image: ${WORKSTATION_IP:-10.0.4.37}:5000/adamaton-audit-monitor:${ADAMATON_AUDIT_MONITOR_TAG:-main}
@@ -660,7 +661,11 @@ services:
       - --audit-address=0xf3922cf86227301ac9a6b856fe6b577a09f96670
       - --http-addr=0.0.0.0:9275
       - --from-block=10825000
+      - --checkpoint-file=/var/lib/adamaton-chain/audit-monitor.checkpoint
+      - --max-backfill-blocks=5000
       - --health-poll-interval=30s
+    volumes:
+      - chain_monitor_state:/var/lib/adamaton-chain
     restart: unless-stopped
     # No port mapping to the host — Caddy reaches it as
     # http://audit-monitor:9275 over the compose default network.
@@ -685,7 +690,11 @@ services:
       - --federation-address=0xe9b840d0454161742eb65b295af4d0aa3723026e
       - --http-addr=0.0.0.0:9276
       - --from-block=10825000
+      - --checkpoint-file=/var/lib/adamaton-chain/federation-monitor.checkpoint
+      - --max-backfill-blocks=5000
       - --health-poll-interval=30s
+    volumes:
+      - chain_monitor_state:/var/lib/adamaton-chain
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9276/health"]
@@ -707,7 +716,11 @@ services:
       - --ledger-address=0x6dced8becbc68b2454ba03756078f0242578737d
       - --http-addr=0.0.0.0:9277
       - --from-block=10825000
+      - --checkpoint-file=/var/lib/adamaton-chain/ledger-monitor.checkpoint
+      - --max-backfill-blocks=5000
       - --health-poll-interval=30s
+    volumes:
+      - chain_monitor_state:/var/lib/adamaton-chain
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9277/health"]
@@ -732,7 +745,11 @@ services:
       - --announcer-address=0x21948CE4758f7641f56a8C57f57fe0532011a1A2
       - --http-addr=0.0.0.0:9279
       - --from-block=10875193
+      - --checkpoint-file=/var/lib/adamaton-chain/stealthmonitor.checkpoint
+      - --max-backfill-blocks=5000
       - --health-poll-interval=30s
+    volumes:
+      - chain_monitor_state:/var/lib/adamaton-chain
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9279/health"]
@@ -770,11 +787,14 @@ services:
       - --registry-address=0xfa24dba9dbfe703133388e81af92b694b71e2d16
       - --http-addr=0.0.0.0:9278
       - --from-block=10825000
+      - --checkpoint-file=/var/lib/adamaton-chain/finalize-bot.checkpoint
+      - --max-backfill-blocks=5000
       - --tick-interval=60s
       - --health-poll-interval=30s
       - --key-file=/run/secrets/finalize-bot.key
     volumes:
       - ./secrets/finalize-bot.key:/run/secrets/finalize-bot.key:ro
+      - chain_monitor_state:/var/lib/adamaton-chain
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9278/health"]
@@ -870,3 +890,4 @@ volumes:
   nano_workspace:
   ldr_data:
   ldr_scripts:
+  chain_monitor_state:
