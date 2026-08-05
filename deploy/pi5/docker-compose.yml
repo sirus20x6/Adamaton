@@ -639,31 +639,26 @@ services:
   # this through Caddy's /network-api/audit/* proxy block.
   #
   # Sepolia RPC notes:
-  #   - publicnode WS exits handle eth_subscribe; HTTP-only RPCs return
-  #     "notifications not supported" from the abigen Watch* helpers.
+  #   - PublicNode's WS endpoint returns standard JSON-RPC responses that
+  #     go-ethereum accepts for both eth_chainId and eth_subscribe.
+  #   - The daemons use WS for live eth_subscribe and HTTP for startup
+  #     eth_getLogs backfill. Override SEPOLIA_RPC_WS / SEPOLIA_RPC_HTTP
+  #     in .env if you have paid/private endpoints.
+  #   - HTTP-only RPCs return "notifications not supported" from the
+  #     abigen Watch* helpers, so --rpc must stay on WS.
   #   - --from-block is set to roughly the deploy window so the daemon's
-  #     in-memory snapshot rebuilds on every restart. Bump the value
-  #     when the contract is re-deployed.
+  #     in-memory snapshot rebuilds on every restart. The monitors chunk
+  #     backfill ranges to stay below public provider eth_getLogs caps.
   audit-monitor:
     profiles: ["chain-services"]
     image: ${WORKSTATION_IP:-10.0.4.37}:5000/adamaton-audit-monitor:${ADAMATON_AUDIT_MONITOR_TAG:-main}
     env_file: [.env, image-tags.env]
     command:
-      # publicnode's public RPC enforces a strict 50k-block-range cap on
-      # eth_getLogs / eth_newFilter; abigen's Watch* helpers do a
-      # bounded initial filter at subscribe time that often blows
-      # through it. Tenderly's public gateway is less strict and
-      # speaks WS; swap back to a paid endpoint if rate limits bite.
-      - --rpc=wss://sepolia.gateway.tenderly.co
+      - --rpc=${SEPOLIA_RPC_WS:-wss://ethereum-sepolia-rpc.publicnode.com}
+      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://ethereum-sepolia-rpc.publicnode.com}
       - --chain-id=11155111
       - --audit-address=0xf3922cf86227301ac9a6b856fe6b577a09f96670
       - --http-addr=0.0.0.0:9275
-      # publicnode's public eth_getLogs has a 50k-block-range limit;
-      # set --from-block close to the current Sepolia head so backfill
-      # stays inside one window. We never expect outcomes posted to a
-      # contract before its own deploy block anyway. v1.2 follow-up:
-      # chunked backfill inside audit-monitor itself so this number
-      # can move freely without operator tuning.
       - --from-block=10825000
       - --health-poll-interval=30s
     restart: unless-stopped
@@ -678,13 +673,14 @@ services:
 
   # federation-monitor indexes the Adamaton v1.0 Federation contract on
   # Sepolia (chain 11155111). Serves /network-api/federation/* via Caddy.
-  # Same WS RPC + tight --from-block window as audit-monitor.
+  # Same WS/HTTP RPC split + tight --from-block window as audit-monitor.
   federation-monitor:
     profiles: ["chain-services"]
     image: ${WORKSTATION_IP:-10.0.4.37}:5000/adamaton-federation-monitor:${ADAMATON_FEDERATION_MONITOR_TAG:-main}
     env_file: [.env, image-tags.env]
     command:
-      - --rpc=wss://sepolia.gateway.tenderly.co
+      - --rpc=${SEPOLIA_RPC_WS:-wss://ethereum-sepolia-rpc.publicnode.com}
+      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://ethereum-sepolia-rpc.publicnode.com}
       - --chain-id=11155111
       - --federation-address=0xe9b840d0454161742eb65b295af4d0aa3723026e
       - --http-addr=0.0.0.0:9276
@@ -705,7 +701,8 @@ services:
     image: ${WORKSTATION_IP:-10.0.4.37}:5000/adamaton-ledger-monitor:${ADAMATON_LEDGER_MONITOR_TAG:-main}
     env_file: [.env, image-tags.env]
     command:
-      - --rpc=wss://sepolia.gateway.tenderly.co
+      - --rpc=${SEPOLIA_RPC_WS:-wss://ethereum-sepolia-rpc.publicnode.com}
+      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://ethereum-sepolia-rpc.publicnode.com}
       - --chain-id=11155111
       - --ledger-address=0x6dced8becbc68b2454ba03756078f0242578737d
       - --http-addr=0.0.0.0:9277
@@ -729,7 +726,8 @@ services:
     image: ${WORKSTATION_IP:-10.0.4.37}:5000/adamaton-stealthmonitor:${ADAMATON_STEALTHMONITOR_TAG:-main}
     env_file: [.env, image-tags.env]
     command:
-      - --rpc=wss://sepolia.gateway.tenderly.co
+      - --rpc=${SEPOLIA_RPC_WS:-wss://ethereum-sepolia-rpc.publicnode.com}
+      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://ethereum-sepolia-rpc.publicnode.com}
       - --chain-id=11155111
       - --announcer-address=0x21948CE4758f7641f56a8C57f57fe0532011a1A2
       - --http-addr=0.0.0.0:9279
@@ -763,7 +761,8 @@ services:
     image: ${WORKSTATION_IP:-10.0.4.37}:5000/adamaton-finalize-bot:${ADAMATON_FINALIZE_BOT_TAG:-main}
     env_file: [.env, image-tags.env]
     command:
-      - --rpc=wss://sepolia.gateway.tenderly.co
+      - --rpc=${SEPOLIA_RPC_WS:-wss://ethereum-sepolia-rpc.publicnode.com}
+      - --backfill-rpc=${SEPOLIA_RPC_HTTP:-https://ethereum-sepolia-rpc.publicnode.com}
       - --chain-id=11155111
       - --audit-address=0xf3922cf86227301ac9a6b856fe6b577a09f96670
       - --ledger-address=0x6dced8becbc68b2454ba03756078f0242578737d
